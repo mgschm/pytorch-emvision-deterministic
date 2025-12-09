@@ -25,9 +25,9 @@ def set_nonlinearity(act, **act_params):
         params['inplace'] = True
 
 
-def rsunet_act_in(width, zfactor=None, act='ReLU', **act_params):
+def rsunet_act_in(width, zfactor=None, act='ReLU', deterministic_architecture=False, **act_params):
     set_nonlinearity(act, **act_params)
-    return RSUNet(width, zfactor=zfactor)
+    return RSUNet(width, zfactor=zfactor, deterministic_architecture=deterministic_architecture)
 
 
 def conv(in_channels, out_channels, kernel_size=3, stride=1, bias=False):
@@ -74,11 +74,19 @@ class ConvBlock(nn.Sequential):
 
 
 class UpBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, up=(1,2,2)):
+    def __init__(self, in_channels, out_channels, up=(1,2,2), deterministic=False):
         super().__init__()
+        # Use nearest neighbor for deterministic behavior, trilinear otherwise
+        mode = 'nearest' if deterministic else 'trilinear'
+        upsample_kwargs = {'scale_factor': up, 'mode': mode}
+        if deterministic:
+            upsample_kwargs['align_corners'] = None
+        else:
+            upsample_kwargs['align_corners'] = False
+
         self.up = nn.Sequential(
-            # nn.Upsample(scale_factor=up, mode='trilinear'),
-            layers.BilinearUp(in_channels, in_channels, factor=up),
+            nn.Upsample(**upsample_kwargs),
+            # layers.BilinearUp(in_channels, in_channels, factor=up),
             conv(in_channels, out_channels, kernel_size=1),
         )
 
@@ -87,9 +95,9 @@ class UpBlock(nn.Module):
 
 
 class UpConvBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, up=(1,2,2)):
+    def __init__(self, in_channels, out_channels, up=(1,2,2), deterministic=False):
         super().__init__()
-        self.up = UpBlock(in_channels, out_channels, up=up)
+        self.up = UpBlock(in_channels, out_channels, up=up, deterministic=deterministic)
         self.conv = ConvBlock(out_channels, out_channels)
 
     def forward(self, x, skip):
@@ -98,7 +106,7 @@ class UpConvBlock(nn.Module):
 
 
 class RSUNet(nn.Module):
-    def __init__(self, width, zfactor=None):
+    def __init__(self, width, zfactor=None, deterministic_architecture=False):
         super().__init__()
         assert len(width) > 1
         depth = len(width) - 1
@@ -111,12 +119,21 @@ class RSUNet(nn.Module):
 
         self.dconvs = nn.ModuleList()
         for d in range(depth):
-            self.dconvs.append(nn.Sequential(nn.MaxPool3d((zfactor[d],2,2)),
-                                             ConvBlock(width[d], width[d+1])))
+            if deterministic_architecture:
+                # Use nearest neighbor downsampling
+                self.dconvs.append(nn.Sequential(
+                    nn.Upsample(scale_factor=(1.0/zfactor[d], 0.5, 0.5), mode='nearest', align_corners=None),
+                    ConvBlock(width[d], width[d+1])))
+            else:
+                # Use MaxPool3d (non-deterministic backward pass)
+                self.dconvs.append(nn.Sequential(
+                    nn.MaxPool3d((zfactor[d],2,2)),
+                    ConvBlock(width[d], width[d+1])))
 
         self.uconvs = nn.ModuleList()
         for d in reversed(range(depth)):
-            self.uconvs.append(UpConvBlock(width[d+1], width[d], up=(zfactor[d],2,2)))
+            self.uconvs.append(UpConvBlock(width[d+1], width[d], up=(zfactor[d],2,2),
+                                          deterministic=deterministic_architecture))
 
         self.final = INAct(width[0])
 
